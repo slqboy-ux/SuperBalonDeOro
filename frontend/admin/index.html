@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Hay Equipo · Admin</title>
+  <style>
+    :root {
+      --bg: #f4f6f8; --card: #ffffff; --text: #1b2430; --muted: #66717f;
+      --border: #dde2e8; --accent: #1f8a4c; --accent-soft: #e3f4ea; --danger: #c0392b;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #11161c; --card: #1a2129; --text: #e6ebf0; --muted: #94a0ad;
+        --border: #2c3640; --accent: #45c07a; --accent-soft: #1c3527; --danger: #ef6b5b;
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text);
+      font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 16px; background: var(--card); border-bottom: 1px solid var(--border);
+      position: sticky; top: 0; z-index: 1; }
+    header h1 { font-size: 17px; margin: 0; }
+    main { max-width: 980px; margin: 0 auto; padding: 16px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    .muted { color: var(--muted); }
+    .error { color: var(--danger); }
+    button, select, input { font: inherit; color: inherit; }
+    button { background: var(--accent); color: #fff; border: 0; border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+    button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--border); }
+    input, select { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+    .login { max-width: 380px; margin: 60px auto; }
+    .login form { display: flex; gap: 8px; margin-top: 12px; }
+    .login input { flex: 1; min-width: 0; }
+    .groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+    .group { text-align: left; background: var(--card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 10px; padding: 14px; }
+    .group:hover { border-color: var(--accent); }
+    .group h3 { margin: 0 0 6px; font-size: 16px; }
+    .stats { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .pill { background: var(--accent-soft); color: var(--accent); border-radius: 999px; padding: 2px 9px; font-size: 13px; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+    .toolbar h2 { margin: 0; flex: 1; min-width: 180px; font-size: 20px; }
+    h4 { margin: 0 0 10px; }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { padding: 7px 8px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+    th:nth-child(2), td:nth-child(2) { text-align: left; }
+    th { color: var(--muted); font-weight: 600; }
+    td.pts { font-weight: 700; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip { border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-size: 14px; }
+    .match { padding: 10px 0; border-bottom: 1px solid var(--border); }
+    .match:last-child { border-bottom: 0; }
+    .score { font-weight: 700; }
+    .two { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 700px) { .two { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>⚽ Hay Equipo · Admin</h1>
+    <button id="logout" class="ghost" hidden>Salir</button>
+  </header>
+  <main id="app"></main>
+
+  <script>
+    const TOKEN_KEY = "hayequipo.adminToken";
+    const app = document.getElementById("app");
+    const logoutBtn = document.getElementById("logout");
+
+    function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; } }
+    function setToken(v) { try { v ? localStorage.setItem(TOKEN_KEY, v) : localStorage.removeItem(TOKEN_KEY); } catch {} }
+
+    function esc(value) {
+      return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    async function api(path) {
+      const res = await fetch(path, { headers: { "X-Admin-Token": getToken() } });
+      if (res.status === 401) { setToken(""); renderLogin("Token inválido."); throw new Error("401"); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || `Error ${res.status}`);
+      return data;
+    }
+
+    function renderLogin(message = "") {
+      logoutBtn.hidden = true;
+      app.innerHTML = `
+        <div class="card login">
+          <h2 style="margin:0">Entrar como admin</h2>
+          <p class="muted">Pegá el valor de <code>ADMIN_TOKEN</code> configurado en el servidor.</p>
+          <form id="loginForm">
+            <input id="tokenInput" type="password" placeholder="Token de admin" autocomplete="current-password" required>
+            <button type="submit">Entrar</button>
+          </form>
+          <p class="error">${esc(message)}</p>
+        </div>`;
+      document.getElementById("loginForm").addEventListener("submit", e => {
+        e.preventDefault();
+        setToken(document.getElementById("tokenInput").value.trim());
+        route();
+      });
+    }
+
+    function fmtDate(value) {
+      if (!value) return "—";
+      const d = new Date(String(value).replace(" ", "T"));
+      return isNaN(d) ? String(value) : d.toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit", year: "numeric" });
+    }
+
+    async function renderGroups() {
+      app.innerHTML = `<p class="muted">Cargando grupos…</p>`;
+      let groups;
+      try { groups = await api("/admin/api/groups"); } catch (e) { if (e.message !== "401") app.innerHTML = `<p class="error">${esc(e.message)}</p>`; return; }
+      logoutBtn.hidden = false;
+      groups.sort((a, b) => String(b.last_match).localeCompare(String(a.last_match)) || b.id - a.id);
+      const totals = groups.reduce((t, g) => ({ p: t.p + g.players, m: t.m + g.matches }), { p: 0, m: 0 });
+      app.innerHTML = `
+        <div class="toolbar">
+          <h2>Grupos (${groups.length})</h2>
+          <span class="muted">${totals.p} jugadores · ${totals.m} partidos en total</span>
+        </div>
+        <div class="groups">
+          ${groups.map(g => `
+            <button class="group" data-id="${g.id}">
+              <h3>${esc(g.name)}</h3>
+              <div class="muted">#${g.id} · creado ${esc(fmtDate(g.created_at))}</div>
+              <div class="muted">Último partido: ${esc(fmtDate(g.last_match))}</div>
+              <div class="stats">
+                <span class="pill">${g.players} jugadores</span>
+                <span class="pill">${g.matches} partidos</span>
+                <span class="pill">${g.seasons} temp.</span>
+                <span class="pill">${g.password ? "🔒 con clave" : "sin clave"}</span>
+              </div>
+            </button>`).join("") || `<p class="muted">No hay grupos todavía.</p>`}
+        </div>`;
+      app.querySelectorAll(".group").forEach(el => el.addEventListener("click", () => { location.hash = `#/grupo/${el.dataset.id}`; }));
+    }
+
+    async function renderGroup(groupId, seasonId) {
+      app.innerHTML = `<p class="muted">Cargando grupo…</p>`;
+      let d;
+      try { d = await api(`/admin/api/groups/${groupId}${seasonId ? `?season_id=${seasonId}` : ""}`); }
+      catch (e) { if (e.message !== "401") app.innerHTML = `<p class="error">${esc(e.message)}</p><p><a href="#/">← Volver</a></p>`; return; }
+      logoutBtn.hidden = false;
+
+      const standingsRows = d.standings.map(s => `
+        <tr>
+          <td>${s.position}</td><td>${esc(s.player_name)}</td>
+          <td class="pts">${s.points}</td><td>${s.played}</td><td>${s.wins}</td><td>${s.draws}</td><td>${s.losses}</td>
+          <td>${s.goals_for}</td><td>${s.goals_against}</td><td>${s.goal_difference > 0 ? "+" : ""}${s.goal_difference}</td>
+        </tr>`).join("");
+
+      const matches = d.matches.map(m => `
+        <div class="match">
+          <div><span class="score">${esc(m.home_name)} ${m.home_goals} – ${m.away_goals} ${esc(m.away_name)}</span></div>
+          <div class="muted">${esc(fmtDate(m.played_at))}${m.location ? " · " + esc(m.location) : ""}${m.notes ? " · " + esc(m.notes) : ""}</div>
+          <div class="muted">${esc(m.home_players.join(", "))} <b>vs</b> ${esc(m.away_players.join(", "))}</div>
+        </div>`).join("");
+
+      const teams = d.teams.map(t => `
+        <div class="match"><b>${esc(t.name)}</b><div class="muted">${esc(t.players.map(p => p.name).join(", ")) || "—"}</div></div>`).join("");
+
+      app.innerHTML = `
+        <div class="toolbar">
+          <a href="#/">← Grupos</a>
+          <h2>${esc(d.group.name)}</h2>
+          <select id="seasonSel">
+            ${d.seasons.map(s => `<option value="${s.id}" ${s.id === d.season_id ? "selected" : ""}>${esc(s.name)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="card muted">
+          #${d.group.id} · creado ${esc(fmtDate(d.group.created_at))} ·
+          clave: ${d.group.password ? `<code>${esc(d.group.password)}</code>` : "sin clave"}
+        </div>
+        <div class="card">
+          <h4>Tabla de posiciones</h4>
+          <div class="scroll">
+            <table>
+              <thead><tr><th>#</th><th>Jugador</th><th>Pts</th><th>PJ</th><th>PG</th><th>PE</th><th>PP</th><th>GF</th><th>GC</th><th>DG</th></tr></thead>
+              <tbody>${standingsRows || `<tr><td colspan="10" class="muted" style="text-align:left">Sin jugadores.</td></tr>`}</tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <h4>Jugadores (${d.players.length})</h4>
+          <div class="chips">${d.players.map(p => `<span class="chip">${esc(p.name)}</span>`).join("") || `<span class="muted">Sin jugadores.</span>`}</div>
+        </div>
+        <div class="two">
+          <div class="card"><h4>Partidos (${d.matches.length})</h4>${matches || `<span class="muted">Sin partidos en esta temporada.</span>`}</div>
+          <div class="card"><h4>Equipos (${d.teams.length})</h4>${teams || `<span class="muted">Sin equipos en esta temporada.</span>`}</div>
+        </div>`;
+      document.getElementById("seasonSel").addEventListener("change", e => {
+        location.hash = `#/grupo/${groupId}/${e.target.value}`;
+      });
+    }
+
+    function route() {
+      if (!getToken()) return renderLogin();
+      const m = location.hash.match(/^#\/grupo\/(\d+)(?:\/(\d+))?/);
+      if (m) return renderGroup(m[1], m[2]);
+      renderGroups();
+    }
+
+    logoutBtn.addEventListener("click", () => { setToken(""); location.hash = ""; renderLogin(); });
+    window.addEventListener("hashchange", route);
+    route();
+  </script>
+</body>
+</html>

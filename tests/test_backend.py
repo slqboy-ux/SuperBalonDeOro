@@ -171,3 +171,61 @@ class DeletePlayerEndpointTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AdminPanelTest(unittest.TestCase):
+    ADMIN = {"X-Admin-Token": "secreto-admin"}
+    _ctx = staticmethod(DeletePlayerEndpointTest._ctx)
+
+    def setUp(self):
+        os.environ["ADMIN_TOKEN"] = "secreto-admin"
+        DeletePlayerEndpointTest.setUp(self)
+
+    def tearDown(self):
+        os.environ.pop("ADMIN_TOKEN", None)
+        DeletePlayerEndpointTest.tearDown(self)
+
+    def _group_with_match(self, name):
+        group = self.client.post("/groups", json={"name": name, "password": "clave"}).json()
+        headers = self._ctx(group["id"], group["season_id"])
+        self.client.post("/players", json={"name": "Ana"}, headers=headers)
+        self.client.post("/players", json={"name": "Beto"}, headers=headers)
+        self.client.post("/teams/generate", json={"team_size": 1}, headers=headers)
+        teams = self.client.get("/teams", headers=headers).json()
+        self.client.post(
+            "/matches",
+            json={"home_team_id": teams[0]["id"], "away_team_id": teams[1]["id"], "home_goals": 3, "away_goals": 0},
+            headers=headers,
+        )
+        return group
+
+    def test_admin_requires_valid_token(self):
+        self.assertEqual(self.client.get("/admin/api/groups").status_code, 401)
+        self.assertEqual(self.client.get("/admin/api/groups", headers={"X-Admin-Token": "otro"}).status_code, 401)
+
+    def test_admin_disabled_without_env_token(self):
+        os.environ.pop("ADMIN_TOKEN", None)
+        self.assertEqual(self.client.get("/admin/api/groups", headers=self.ADMIN).status_code, 503)
+
+    def test_admin_lists_groups_and_shows_standings(self):
+        group = self._group_with_match("Los del jueves")
+        groups = self.client.get("/admin/api/groups", headers=self.ADMIN).json()
+        listed = next(g for g in groups if g["id"] == group["id"])
+        self.assertEqual(listed["players"], 2)
+        self.assertEqual(listed["matches"], 1)
+        self.assertEqual(listed["password"], "clave")
+
+        detail = self.client.get(f"/admin/api/groups/{group['id']}", headers=self.ADMIN).json()
+        self.assertEqual(detail["group"]["name"], "Los del jueves")
+        self.assertEqual(len(detail["players"]), 2)
+        self.assertEqual(len(detail["matches"]), 1)
+        self.assertEqual(detail["standings"][0]["points"], 3)
+        self.assertEqual(detail["standings"][0]["position"], 1)
+
+    def test_admin_detail_unknown_group_is_404(self):
+        self.assertEqual(self.client.get("/admin/api/groups/9999", headers=self.ADMIN).status_code, 404)
+
+    def test_admin_page_is_served(self):
+        response = self.client.get("/admin/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Hay Equipo · Admin", response.text)

@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import hmac
 import os
 import random
 import sqlite3
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 
 try:
     import psycopg
@@ -894,6 +896,100 @@ def create_season(payload: dict[str, Any]) -> dict[str, Any]:
         season_id = last_insert_id(cursor)
         conn.commit()
     return {"id": season_id, "group_id": group_id, "name": name}
+
+
+# ---------------------------------------------------------------------------
+# Panel de admin (solo lectura). Se habilita definiendo ADMIN_TOKEN en el
+# entorno; cada request tiene que mandar ese valor en el header X-Admin-Token.
+# Reusa los mismos cálculos que ve cada grupo, fijando el contexto a mano.
+# ---------------------------------------------------------------------------
+
+
+def require_admin(x_admin_token: str | None) -> None:
+    expected = os.environ.get("ADMIN_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="Panel de admin deshabilitado: falta ADMIN_TOKEN en el servidor")
+    if not x_admin_token or not hmac.compare_digest(x_admin_token.strip().encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="Token de admin inválido")
+
+
+@contextmanager
+def _as_group(group_id: int, season_id: int = 0):
+    group_token = _requested_group_id.set(group_id)
+    season_token = _requested_season_id.set(season_id)
+    try:
+        yield
+    finally:
+        _requested_group_id.reset(group_token)
+        _requested_season_id.reset(season_token)
+
+
+@app.get("/admin/api/groups")
+def admin_list_groups(x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
+    require_admin(x_admin_token)
+    with get_conn() as conn:
+        groups = conn.execute("SELECT id, name, password, created_at FROM groups ORDER BY id ASC").fetchall()
+        result: list[dict[str, Any]] = []
+        for group in groups:
+            gid = group["id"]
+            players = conn.execute("SELECT COUNT(*) AS total FROM players WHERE group_id = ?", (gid,)).fetchone()["total"]
+            seasons = conn.execute("SELECT COUNT(*) AS total FROM seasons WHERE group_id = ?", (gid,)).fetchone()["total"]
+            match_stats = conn.execute(
+                "SELECT COUNT(*) AS total, MAX(played_at) AS last_played FROM matches WHERE group_id = ?",
+                (gid,),
+            ).fetchone()
+            result.append({
+                "id": gid,
+                "name": group["name"],
+                "password": (group["password"] or "").strip(),
+                "created_at": str(group["created_at"] or ""),
+                "players": players,
+                "seasons": seasons,
+                "matches": match_stats["total"],
+                "last_match": str(match_stats["last_played"] or ""),
+            })
+    return result
+
+
+@app.get("/admin/api/groups/{group_id}")
+def admin_group_detail(
+    group_id: int,
+    season_id: int = 0,
+    x_admin_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    require_admin(x_admin_token)
+    with get_conn() as conn:
+        group = conn.execute("SELECT id, name, password, created_at FROM groups WHERE id = ?", (group_id,)).fetchone()
+        if group is None:
+            raise HTTPException(status_code=404, detail="Grupo no encontrado")
+        seasons = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT id, name FROM seasons WHERE group_id = ? ORDER BY id ASC", (group_id,)
+            ).fetchall()
+        ]
+
+    with _as_group(group_id, season_id):
+        active_season_id = get_current_season_id()
+        players = get_players()
+        standings = get_standings()
+        teams = get_teams()
+        matches = get_matches()
+
+    return {
+        "group": {
+            "id": group["id"],
+            "name": group["name"],
+            "password": (group["password"] or "").strip(),
+            "created_at": str(group["created_at"] or ""),
+        },
+        "seasons": seasons,
+        "season_id": active_season_id,
+        "players": players,
+        "standings": standings,
+        "teams": teams,
+        "matches": matches,
+    }
 
 
 app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="static")
