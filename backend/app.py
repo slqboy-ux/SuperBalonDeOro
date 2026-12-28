@@ -815,7 +815,6 @@ def get_groups() -> list[dict[str, Any]]:
         result.append({
             "id": row["id"],
             "name": row["name"],
-            "password": password_value,
             "has_password": bool(password_value),
         })
     return result

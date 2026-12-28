@@ -64,6 +64,14 @@ class DeletePlayerEndpointTest(unittest.TestCase):
         response = self.client.post("/players", json={"name": "Ana"})
         self.assertEqual(response.status_code, 400)
 
+    def test_groups_list_does_not_expose_passwords(self):
+        self.client.post("/groups", json={"name": "Privado", "password": "clave-secreta"})
+        response = self.client.get("/groups")
+        self.assertNotIn("clave-secreta", response.text)
+        listed = next(g for g in response.json() if g["name"] == "Privado")
+        self.assertNotIn("password", listed)
+        self.assertTrue(listed["has_password"])
+
     def test_login_with_wrong_password_is_rejected_and_returns_season(self):
         group = self.client.post("/groups", json={"name": "Privado", "password": "1234"}).json()
         bad = self.client.post("/groups/login", json={"group_id": group["id"], "password": "nope"})
