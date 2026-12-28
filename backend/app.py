@@ -183,6 +183,41 @@ def ensure_column(table_name: str, column_name: str, column_sql: str, conn: Any 
             conn.close()
 
 
+def _close_open_groups_once(conn: Any) -> None:
+    """Limpieza única de la base de producción (2026-12-28).
+
+    Borra los grupos vacíos sin contraseña y vuelve privado el que era de ejemplo,
+    con una contraseña al azar que se consulta en el panel de admin.
+    """
+    flag = "closed_open_groups_2026_12_28"
+    if conn.execute("SELECT 1 FROM settings WHERE key = ?", (flag,)).fetchone() is not None:
+        return
+    # Sólo la base de producción tiene este grupo con este id.
+    if conn.execute("SELECT 1 FROM groups WHERE id = 2 AND name = 'AMIGOS DE SERGINHO'").fetchone() is None:
+        return
+
+    for group_id, name in ((1, "Mi grupo"), (4, "Gustavo"), (7, "Mi grupo"), (8, "Mi grupo")):
+        empty = conn.execute(
+            """
+            SELECT 1 FROM groups g
+            WHERE g.id = ? AND g.name = ? AND TRIM(COALESCE(g.password, '')) = ''
+              AND NOT EXISTS (SELECT 1 FROM players WHERE group_id = g.id)
+              AND NOT EXISTS (SELECT 1 FROM teams WHERE group_id = g.id)
+              AND NOT EXISTS (SELECT 1 FROM matches WHERE group_id = g.id)
+            """,
+            (group_id, name),
+        ).fetchone()
+        if empty is not None:
+            conn.execute("DELETE FROM seasons WHERE group_id = ?", (group_id,))
+            conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+
+    conn.execute(
+        "UPDATE groups SET password = ?, is_public = 0 WHERE id = 2 AND TRIM(COALESCE(password, '')) = ''",
+        (secrets.token_hex(4),),
+    )
+    conn.execute("INSERT INTO settings (key, value) VALUES (?, 'done')", (flag,))
+
+
 def init_db() -> None:
     with get_conn() as conn:
         conn.execute(
@@ -330,6 +365,7 @@ def init_db() -> None:
             "UPDATE matches SET group_id = COALESCE(group_id, 1), season_id = COALESCE(season_id, 1) WHERE group_id IS NULL OR season_id IS NULL"
         )
 
+        _close_open_groups_once(conn)
         conn.commit()
 
 
@@ -945,8 +981,10 @@ def _validate_visibility(is_public: Any, has_password: bool) -> bool:
 def create_group(payload: dict[str, Any]) -> dict[str, Any]:
     name = str(payload.get("name") or "").strip() or "Mi grupo"
     password = str(payload.get("password") or "").strip()
-    # Si el cliente no elige: con contraseña es invisible, sin contraseña visible.
-    is_public = _validate_visibility(payload.get("is_public", not password), bool(password))
+    # Sólo quedan sin contraseña los grupos anteriores a esta regla (el de ejemplo).
+    if not password:
+        raise HTTPException(status_code=400, detail="El grupo necesita una contraseña")
+    is_public = _validate_visibility(payload.get("is_public", False), True)
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO groups (name, password, is_public) VALUES (?, ?, ?)",

@@ -7,6 +7,16 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 
+def open_group(case, name):
+    """Grupo sin contraseña, como el de ejemplo: ya no se pueden crear por la API."""
+    with case.backend.get_conn() as conn:
+        group_id = conn.execute("INSERT INTO groups (name, password, is_public) VALUES (?, '', 1)", (name,)).lastrowid
+        season_id = conn.execute(
+            "INSERT INTO seasons (group_id, name) VALUES (?, 'Primer Temporada')", (group_id,)
+        ).lastrowid
+    return {"id": group_id, "season_id": season_id}
+
+
 class DeletePlayerEndpointTest(unittest.TestCase):
     def setUp(self):
         self.temp_db = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
@@ -34,8 +44,8 @@ class DeletePlayerEndpointTest(unittest.TestCase):
         return headers
 
     def test_two_devices_in_different_groups_do_not_collide(self):
-        group_a = self.client.post("/groups", json={"name": "Grupo A", "password": ""}).json()
-        group_b = self.client.post("/groups", json={"name": "Grupo B", "password": ""}).json()
+        group_a = open_group(self, "Grupo A")
+        group_b = open_group(self, "Grupo B")
         device_a = self._ctx(group_a["id"], group_a["season_id"])
         device_b = self._ctx(group_b["id"], group_b["season_id"])
 
@@ -54,8 +64,8 @@ class DeletePlayerEndpointTest(unittest.TestCase):
         self.assertEqual(self.client.get("/config", headers=device_b).json()["group_name"], "Grupo B")
 
     def test_season_from_another_group_is_not_used(self):
-        group_a = self.client.post("/groups", json={"name": "Grupo A", "password": ""}).json()
-        group_b = self.client.post("/groups", json={"name": "Grupo B", "password": ""}).json()
+        group_a = open_group(self, "Grupo A")
+        group_b = open_group(self, "Grupo B")
         config = self.client.get("/config", headers=self._ctx(group_a["id"], group_b["season_id"])).json()
         self.assertEqual(config["current_group_id"], group_a["id"])
         self.assertEqual(config["current_season_id"], group_a["season_id"])
@@ -87,9 +97,8 @@ class DeletePlayerEndpointTest(unittest.TestCase):
         self.assertEqual(config_response.json()["current_season_id"], 0)
 
     def test_config_accepts_numeric_group_and_season_selection(self):
-        group_response = self.client.post("/groups", json={"name": "Grupo test", "password": ""})
-        self.assertEqual(group_response.status_code, 200)
-        group_id = group_response.json()["id"]
+        group_response = open_group(self, "Grupo test")
+        group_id = group_response["id"]
 
         season_response = self.client.post("/seasons", json={"group_id": group_id, "name": "Temporada 2026"})
         self.assertEqual(season_response.status_code, 200)
@@ -104,9 +113,8 @@ class DeletePlayerEndpointTest(unittest.TestCase):
         self.assertEqual(config_response.json()["current_season_id"], season_id)
 
     def test_delete_single_player_removes_player_from_group(self):
-        group_response = self.client.post("/groups", json={"name": "Grupo test", "password": ""})
-        self.assertEqual(group_response.status_code, 200)
-        headers = self._ctx(group_response.json()["id"])
+        group_response = open_group(self, "Grupo test")
+        headers = self._ctx(group_response["id"])
 
         player_response = self.client.post("/players", json={"name": "Ana"}, headers=headers)
         self.assertEqual(player_response.status_code, 200)
@@ -133,9 +141,8 @@ class DeletePlayerEndpointTest(unittest.TestCase):
             os.environ.pop("RAILWAY_ENVIRONMENT", None)
 
     def test_match_payload_accepts_schedule_location_and_notes(self):
-        group_response = self.client.post("/groups", json={"name": "Grupo fixture", "password": ""})
-        self.assertEqual(group_response.status_code, 200)
-        group_id = group_response.json()["id"]
+        group_response = open_group(self, "Grupo fixture")
+        group_id = group_response["id"]
 
         season_response = self.client.post("/seasons", json={"group_id": group_id, "name": "Temporada prueba"})
         self.assertEqual(season_response.status_code, 200)
@@ -309,14 +316,24 @@ class GroupAccessTest(unittest.TestCase):
         wrong, missing = login("Los Ñandúes", "no"), login("No existe", "no")
         self.assertEqual((wrong.status_code, wrong.json()), (missing.status_code, missing.json()))
 
-    def test_visibility_toggle_and_password_requirement(self):
+    def test_visibility_toggle(self):
         _, viewer, editor = self._group("Cambia", False)
         toggle = lambda value, h: self.client.post("/groups/visibility", json={"is_public": value}, headers=h)
         self.assertEqual(toggle(True, editor).status_code, 200)
         self.assertEqual(len(self.client.get("/players", headers=viewer).json()), 2)
         self.assertEqual(toggle(False, editor).status_code, 200)
         self.assertEqual(self.client.get("/players", headers=viewer).json(), [])
-        self.assertEqual(self.client.post("/groups", json={"name": "Z", "is_public": False}).status_code, 400)
+
+    def test_new_groups_require_password(self):
+        for body in ({"name": "Z"}, {"name": "Z", "password": "  "}, {"name": "Z", "is_public": True}):
+            self.assertEqual(self.client.post("/groups", json=body).status_code, 400, body)
+        self.assertNotIn('"Z"', self.client.get("/groups").text)
+
+    def test_open_example_group_stays_editable_but_cannot_be_hidden(self):
+        headers = {"X-Group-Id": str(open_group(self, "Ejemplo")["id"])}
+        self.assertEqual(self.client.post("/players", json={"name": "Ana"}, headers=headers).status_code, 200)
+        hide = self.client.post("/groups/visibility", json={"is_public": False}, headers=headers)
+        self.assertEqual(hide.status_code, 400)
 
     def test_migration_hides_only_groups_with_password_and_runs_once(self):
         with self.backend.get_conn() as conn:
@@ -340,7 +357,7 @@ class RedrawTeamsTest(unittest.TestCase):
     tearDown = DeletePlayerEndpointTest.tearDown
 
     def test_redrawing_teams_keeps_points_and_history(self):
-        group = self.client.post("/groups", json={"name": "Fechas"}).json()
+        group = open_group(self, "Fechas")
         headers = {"X-Group-Id": str(group["id"]), "X-Season-Id": str(group["season_id"])}
         get = lambda path: self.client.get(path, headers=headers).json()
         post = lambda path, body: self.client.post(path, json=body, headers=headers)
@@ -368,3 +385,45 @@ class RedrawTeamsTest(unittest.TestCase):
 
         with self.backend.get_conn() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM teams").fetchone()[0], 6)
+
+
+class CloseOpenGroupsTest(unittest.TestCase):
+    setUp = DeletePlayerEndpointTest.setUp
+    tearDown = DeletePlayerEndpointTest.tearDown
+
+    def _groups(self):
+        with self.backend.get_conn() as conn:
+            return {row["id"]: dict(row) for row in conn.execute("SELECT * FROM groups").fetchall()}
+
+    def test_cleanup_deletes_only_empty_groups_and_runs_once(self):
+        # Mismos ids y nombres que producción; el 7 recibió un jugador a último momento.
+        with self.backend.get_conn() as conn:
+            for group_id, name, password in (
+                (2, "AMIGOS DE SERGINHO", ""), (3, "Con clave", "x"), (4, "Gustavo", ""),
+                (7, "Mi grupo", ""), (8, "Mi grupo", ""), (9, "Otro", ""),
+            ):
+                conn.execute("INSERT INTO groups (id, name, password) VALUES (?, ?, ?)", (group_id, name, password))
+                conn.execute("INSERT INTO seasons (group_id, name) VALUES (?, 'T')", (group_id,))
+            conn.execute("INSERT INTO players (name, group_id) VALUES ('Ana', 2)")
+            conn.execute("INSERT INTO players (name, group_id) VALUES ('Beto', 7)")
+
+        self.backend.init_db()
+        groups = self._groups()
+        self.assertEqual(set(groups), {2, 3, 7, 9})
+        password = groups[2]["password"]
+        self.assertEqual((len(password), groups[2]["is_public"]), (8, 0))
+        self.assertEqual(groups[3]["password"], "x")
+
+        self.assertEqual(self.client.get("/players", headers={"X-Group-Id": "2"}).json(), [])
+        login = self.client.post(
+            "/groups/login", json={"group_name": "Amigos de Serginho", "password": password}
+        ).json()
+        players = self.client.get("/players", headers={"X-Group-Id": "2", "X-Group-Token": login["token"]}).json()
+        self.assertEqual([player["name"] for player in players], ["Ana"])
+
+        self.backend.init_db()
+        self.assertEqual(self._groups(), groups)
+
+    def test_cleanup_ignores_other_databases(self):
+        self.backend.init_db()
+        self.assertIn(1, self._groups())

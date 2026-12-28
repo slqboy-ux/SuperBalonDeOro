@@ -821,12 +821,13 @@ async function createGroup() {
   const name = window.prompt("Nombre del grupo", "Mi grupo");
   if (!name) return;
 
-  const password = window.prompt("Contraseña del grupo (opcional)", "");
+  const password = window.prompt("Contraseña del grupo (hace falta para modificarlo)", "");
   if (password === null) return;
-  // Sin contraseña el grupo sólo puede ser visible.
-  const isPublic =
-    !password.trim() ||
-    window.confirm("¿Querés que el grupo sea VISIBLE?\n\nAceptar: cualquiera puede seguir la tabla, sin modificar.\nCancelar: invisible, sólo se ve con la contraseña.");
+  if (!password.trim()) {
+    alert("El grupo necesita una contraseña.");
+    return;
+  }
+  const isPublic = window.confirm("¿Querés que el grupo sea VISIBLE?\n\nAceptar: cualquiera puede seguir la tabla, sin modificar.\nCancelar: invisible, sólo se ve con la contraseña.");
 
   try {
     const response = await fetchJson(`${apiUrl}/groups`, {
@@ -850,8 +851,8 @@ async function createGroupFromGate() {
     return;
   }
   const isPublic = newGroupPublicInput.checked;
-  if (!isPublic && !password) {
-    alert("Un grupo invisible necesita contraseña. Poné una o marcá el grupo como visible.");
+  if (!password) {
+    alert("El grupo necesita una contraseña.");
     return;
   }
 
