@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import os
 import random
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -73,8 +75,13 @@ app.add_middleware(
 # el servidor, así dos grupos usando la app a la vez no se pisan.
 GROUP_HEADER = b"x-group-id"
 SEASON_HEADER = b"x-season-id"
+TOKEN_HEADER = b"x-group-token"
 _requested_group_id: ContextVar[int] = ContextVar("requested_group_id", default=0)
 _requested_season_id: ContextVar[int] = ContextVar("requested_season_id", default=0)
+# Token que entrega el servidor al validar la contraseña del grupo.
+_requested_group_token: ContextVar[str] = ContextVar("requested_group_token", default="")
+# Sólo lo activa el panel de admin, para leer también los grupos invisibles.
+_admin_read: ContextVar[bool] = ContextVar("admin_read", default=False)
 
 
 def _parse_positive_int(raw: Any) -> int:
@@ -98,11 +105,13 @@ class DeviceContextMiddleware:
         headers = dict(scope.get("headers") or [])
         group_token = _requested_group_id.set(_parse_positive_int(headers.get(GROUP_HEADER, b"").decode("latin-1")))
         season_token = _requested_season_id.set(_parse_positive_int(headers.get(SEASON_HEADER, b"").decode("latin-1")))
+        access_token = _requested_group_token.set(headers.get(TOKEN_HEADER, b"").decode("latin-1").strip())
         try:
             await self.inner_app(scope, receive, send)
         finally:
             _requested_group_id.reset(group_token)
             _requested_season_id.reset(season_token)
+            _requested_group_token.reset(access_token)
 
 
 app.add_middleware(DeviceContextMiddleware)
@@ -291,9 +300,21 @@ def init_db() -> None:
                 )
 
         ensure_column("groups", "password", "TEXT DEFAULT ''", conn)
+        # NULL = grupo anterior a esta opción. Los que tenían contraseña esperaban
+        # ser privados, así que quedan invisibles; el resto sigue visible.
+        ensure_column("groups", "is_public", "INTEGER", conn)
+        conn.execute(
+            "UPDATE groups SET is_public = CASE WHEN TRIM(COALESCE(password, '')) = '' THEN 1 ELSE 0 END WHERE is_public IS NULL"
+        )
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('auth_secret', ?) ON CONFLICT(key) DO NOTHING",
+            (secrets.token_hex(32),),
+        )
         ensure_column("players", "group_id", "INTEGER NOT NULL DEFAULT 1", conn)
         ensure_column("teams", "group_id", "INTEGER NOT NULL DEFAULT 1", conn)
         ensure_column("teams", "season_id", "INTEGER NOT NULL DEFAULT 1", conn)
+        # 0 = equipo de una fecha anterior: no se lista, pero sus partidos siguen sumando.
+        ensure_column("teams", "active", "INTEGER NOT NULL DEFAULT 1", conn)
         ensure_column("matches", "group_id", "INTEGER NOT NULL DEFAULT 1", conn)
         ensure_column("matches", "season_id", "INTEGER NOT NULL DEFAULT 1", conn)
         ensure_column("matches", "location", "TEXT DEFAULT ''", conn)
@@ -322,19 +343,56 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def get_current_group_id() -> int:
-    group_id = _requested_group_id.get()
+def _stored_password(group: Any) -> str:
+    return (group["password"] or "").strip()
+
+
+def _fetch_group(group_id: int) -> Any:
     if group_id <= 0:
-        return 0
+        return None
     with get_conn() as conn:
-        row = conn.execute("SELECT id FROM groups WHERE id = ?", (group_id,)).fetchone()
-    return group_id if row is not None else 0
+        return conn.execute("SELECT id, name, password, is_public FROM groups WHERE id = ?", (group_id,)).fetchone()
+
+
+def group_token(group: Any) -> str:
+    """Token de acceso del grupo. Depende de la contraseña: si cambia, deja de valer."""
+    with get_conn() as conn:
+        secret = conn.execute("SELECT value FROM settings WHERE key = 'auth_secret'").fetchone()["value"]
+    message = f"{group['id']}:{_stored_password(group)}"
+    return hmac.new(secret.encode(), message.encode(), hashlib.sha256).hexdigest()
+
+
+def can_edit_group(group: Any) -> bool:
+    if group is None:
+        return False
+    if not _stored_password(group):
+        return True
+    return hmac.compare_digest(_requested_group_token.get().encode(), group_token(group).encode())
+
+
+def can_read_group(group: Any) -> bool:
+    if group is None:
+        return False
+    return bool(group["is_public"]) or _admin_read.get() or can_edit_group(group)
+
+
+def get_current_group_id() -> int:
+    """Grupo del request, o 0 si no existe o es invisible y no trae un token válido."""
+    group = _fetch_group(_requested_group_id.get())
+    return int(group["id"]) if can_read_group(group) else 0
 
 
 def require_group_id() -> int:
     group_id = get_current_group_id()
     if group_id <= 0:
         raise HTTPException(status_code=400, detail="Elegí un grupo y una temporada antes de continuar")
+    return group_id
+
+
+def require_editor_group_id() -> int:
+    group_id = require_group_id()
+    if not can_edit_group(_fetch_group(group_id)):
+        raise HTTPException(status_code=403, detail="Para modificar este grupo necesitás la contraseña")
     return group_id
 
 
@@ -391,12 +449,13 @@ def get_season_name(season_id: int | None = None) -> str:
 
 
 @app.get("/config")
-def get_config() -> dict[str, str | int]:
+def get_config() -> dict[str, Any]:
     with get_conn() as conn:
         rows = conn.execute("SELECT key, value FROM settings").fetchall()
     data = {row["key"]: row["value"] for row in rows}
     current_group_id = get_current_group_id()
     current_season_id = get_current_season_id()
+    group = _fetch_group(current_group_id)
     return {
         "brand": data.get("brand", "SuperBalon"),
         "season_name": get_season_name(current_season_id),
@@ -404,14 +463,15 @@ def get_config() -> dict[str, str | int]:
         "group_name": get_group_name(current_group_id),
         "current_group_id": current_group_id,
         "current_season_id": current_season_id,
+        "can_edit": can_edit_group(group),
+        "is_public": bool(group and group["is_public"]),
+        "has_password": bool(group and _stored_password(group)),
     }
 
 
 @app.post("/config")
-def update_config(payload: dict[str, Any]) -> dict[str, str | int]:
+def update_config(payload: dict[str, Any]) -> dict[str, Any]:
     season_name = (payload.get("season_name") or "").strip()
-    tagline = (payload.get("tagline") or "").strip()
-    brand = (payload.get("brand") or "").strip()
     current_group_id = payload.get("current_group_id")
     current_season_id = payload.get("current_season_id")
 
@@ -438,25 +498,16 @@ def update_config(payload: dict[str, Any]) -> dict[str, str | int]:
         season_id = parse_non_negative_int(current_season_id, "current_season_id")
         _requested_season_id.set(season_id)
 
-    with get_conn() as conn:
-        if season_name:
-            selected_season_id = get_current_season_id()
-            if selected_season_id > 0:
-                conn.execute(
-                    "UPDATE seasons SET name = ? WHERE id = ? AND group_id = ?",
-                    (season_name, selected_season_id, get_current_group_id()),
-                )
-        if tagline:
+    # "brand" y "tagline" son globales para todos los grupos: no se editan por API.
+    if season_name:
+        editor_group_id = require_editor_group_id()
+        selected_season_id = get_current_season_id()
+        with get_conn() as conn:
             conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('tagline', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (tagline,),
+                "UPDATE seasons SET name = ? WHERE id = ? AND group_id = ?",
+                (season_name, selected_season_id, editor_group_id),
             )
-        if brand:
-            conn.execute(
-                "INSERT INTO settings (key, value) VALUES ('brand', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (brand,),
-            )
-        conn.commit()
+            conn.commit()
 
     return get_config()
 
@@ -478,7 +529,7 @@ def create_player(payload: dict[str, str]) -> dict[str, Any]:
     if not name:
         raise HTTPException(status_code=400, detail="El nombre no puede estar vacío")
 
-    current_group_id = require_group_id()
+    current_group_id = require_editor_group_id()
     with get_conn() as conn:
         try:
             cursor = conn.execute(
@@ -498,7 +549,7 @@ def create_player(payload: dict[str, str]) -> dict[str, Any]:
 
 @app.delete("/players/{player_id}")
 def delete_player(player_id: int) -> dict[str, str | int]:
-    current_group_id = get_current_group_id()
+    current_group_id = require_editor_group_id()
     with get_conn() as conn:
         player = conn.execute(
             "SELECT id FROM players WHERE id = ? AND group_id = ?",
@@ -515,7 +566,7 @@ def delete_player(player_id: int) -> dict[str, str | int]:
 
 @app.delete("/players")
 def delete_players() -> dict[str, str]:
-    current_group_id = require_group_id()
+    current_group_id = require_editor_group_id()
     with get_conn() as conn:
         team_ids = conn.execute(
             "SELECT id FROM teams WHERE group_id = ?",
@@ -538,7 +589,7 @@ def get_teams() -> list[dict[str, Any]]:
     current_season_id = get_current_season_id()
     with get_conn() as conn:
         team_rows = conn.execute(
-            "SELECT id, name FROM teams WHERE group_id = ? AND season_id = ? ORDER BY id",
+            "SELECT id, name FROM teams WHERE group_id = ? AND season_id = ? AND active = 1 ORDER BY id",
             (current_group_id, current_season_id),
         ).fetchall()
 
@@ -566,7 +617,7 @@ def get_teams() -> list[dict[str, Any]]:
 def generate_teams(payload: dict[str, Any] | None = None) -> dict[str, Any]:
     data = payload or {}
     team_size = int(data.get("team_size") or 2)
-    current_group_id = require_group_id()
+    current_group_id = require_editor_group_id()
     current_season_id = require_season_id()
     if team_size < 1:
         raise HTTPException(status_code=400, detail="El tamaño del equipo debe ser mayor a 0")
@@ -579,8 +630,16 @@ def generate_teams(payload: dict[str, Any] | None = None) -> dict[str, Any]:
         if len(players) < 2:
             raise HTTPException(status_code=400, detail="Necesitás al menos 2 jugadores para armar equipos")
 
-        conn.execute("DELETE FROM team_players WHERE team_id IN (SELECT id FROM teams WHERE group_id = ? AND season_id = ?)", (current_group_id, current_season_id))
-        conn.execute("DELETE FROM teams WHERE group_id = ? AND season_id = ?", (current_group_id, current_season_id))
+        # Los equipos anteriores que ya jugaron se archivan: la tabla y el historial
+        # salen de sus partidos. Sólo se borran los que nunca jugaron.
+        season_scope = (current_group_id, current_season_id)
+        conn.execute("UPDATE teams SET active = 0 WHERE group_id = ? AND season_id = ?", season_scope)
+        unplayed = (
+            "SELECT id FROM teams WHERE group_id = ? AND season_id = ? AND active = 0"
+            " AND NOT EXISTS (SELECT 1 FROM matches m WHERE m.home_team_id = teams.id OR m.away_team_id = teams.id)"
+        )
+        conn.execute(f"DELETE FROM team_players WHERE team_id IN ({unplayed})", season_scope)
+        conn.execute(f"DELETE FROM teams WHERE id IN ({unplayed})", season_scope)
 
         shuffled = [row for row in players]
         random.shuffle(shuffled)
@@ -656,7 +715,7 @@ def get_matches() -> list[dict[str, Any]]:
 
 @app.post("/matches")
 def add_match(payload: dict[str, Any]) -> dict[str, Any]:
-    current_group_id = require_group_id()
+    current_group_id = require_editor_group_id()
     current_season_id = require_season_id()
     home_team_id = int(payload.get("home_team_id") or 0)
     away_team_id = int(payload.get("away_team_id") or 0)
@@ -673,7 +732,7 @@ def add_match(payload: dict[str, Any]) -> dict[str, Any]:
 
     with get_conn() as conn:
         exists = conn.execute(
-            "SELECT 1 FROM teams WHERE id IN (?, ?) AND group_id = ? AND season_id = ?",
+            "SELECT 1 FROM teams WHERE id IN (?, ?) AND group_id = ? AND season_id = ? AND active = 1",
             (home_team_id, away_team_id, current_group_id, current_season_id),
         ).fetchall()
         if len(exists) != 2:
@@ -807,67 +866,116 @@ def get_summary() -> dict[str, Any]:
 
 @app.get("/groups")
 def get_groups() -> list[dict[str, Any]]:
+    """Grupos visibles, más el del request si es invisible pero trae su token."""
+    current_group_id = get_current_group_id()
     with get_conn() as conn:
-        rows = conn.execute("SELECT id, name, password FROM groups ORDER BY id ASC").fetchall()
-    result = []
-    for row in rows:
-        password_value = (row["password"] or "").strip()
-        result.append({
+        rows = conn.execute(
+            "SELECT id, name, password, is_public FROM groups WHERE is_public = 1 OR id = ? ORDER BY id ASC",
+            (current_group_id,),
+        ).fetchall()
+    return [
+        {
             "id": row["id"],
             "name": row["name"],
-            "has_password": bool(password_value),
-        })
-    return result
+            "has_password": bool(_stored_password(row)),
+            "is_public": bool(row["is_public"]),
+        }
+        for row in rows
+    ]
 
 
 @app.post("/groups/login")
 def login_group(payload: dict[str, Any]) -> dict[str, Any]:
-    group_id_raw = payload.get("group_id")
-    try:
-        group_id = int(group_id_raw) if group_id_raw is not None else 0
-    except (TypeError, ValueError):
-        group_id = 0
-    password = (payload.get("password") or "").strip()
-    if group_id <= 0:
-        raise HTTPException(status_code=400, detail="Grupo inválido")
+    """Valida la contraseña y entrega el token. Acepta group_id o, para los grupos
+    invisibles (que no se listan), group_name."""
+    group_id = _parse_positive_int(payload.get("group_id"))
+    group_name = str(payload.get("group_name") or "").strip()
+    password = str(payload.get("password") or "").strip()
 
-    with get_conn() as conn:
-        group = conn.execute(
-            "SELECT id, password FROM groups WHERE id = ?",
-            (group_id,),
-        ).fetchone()
+    if group_id > 0:
+        group = _fetch_group(group_id)
         if group is None:
             raise HTTPException(status_code=404, detail="Grupo no encontrado")
+        candidates = [group]
+        error = "Contraseña incorrecta"
+    elif group_name:
+        with get_conn() as conn:
+            rows = conn.execute("SELECT id, name, password, is_public FROM groups ORDER BY id ASC").fetchall()
+        candidates = [row for row in rows if row["name"].strip().casefold() == group_name.casefold()]
+        # Mismo mensaje exista o no: no revela qué grupos invisibles hay.
+        error = "Nombre o contraseña incorrectos"
+    else:
+        raise HTTPException(status_code=400, detail="Grupo inválido")
 
-        stored_password = (group["password"] or "").strip()
-        if stored_password and stored_password != password:
-            raise HTTPException(status_code=403, detail="Contraseña incorrecta")
+    group = next(
+        (
+            row
+            for row in candidates
+            if not _stored_password(row) or hmac.compare_digest(_stored_password(row).encode(), password.encode())
+        ),
+        None,
+    )
+    if group is None:
+        raise HTTPException(status_code=403, detail=error)
 
+    with get_conn() as conn:
         season = conn.execute(
             "SELECT id FROM seasons WHERE group_id = ? ORDER BY id ASC LIMIT 1",
-            (group_id,),
+            (group["id"],),
         ).fetchone()
 
-    return {"ok": True, "group_id": group_id, "season_id": int(season["id"]) if season else 0}
+    return {
+        "ok": True,
+        "group_id": group["id"],
+        "name": group["name"],
+        "season_id": int(season["id"]) if season else 0,
+        "token": group_token(group),
+    }
+
+
+def _validate_visibility(is_public: Any, has_password: bool) -> bool:
+    if not isinstance(is_public, bool):
+        raise HTTPException(status_code=400, detail="Visibilidad inválida")
+    if not is_public and not has_password:
+        raise HTTPException(status_code=400, detail="Un grupo invisible necesita contraseña")
+    return is_public
 
 
 @app.post("/groups")
-def create_group(payload: dict[str, str]) -> dict[str, Any]:
-    name = (payload.get("name") or "").strip() or "Mi grupo"
-    password = (payload.get("password") or "").strip()
+def create_group(payload: dict[str, Any]) -> dict[str, Any]:
+    name = str(payload.get("name") or "").strip() or "Mi grupo"
+    password = str(payload.get("password") or "").strip()
+    # Si el cliente no elige: con contraseña es invisible, sin contraseña visible.
+    is_public = _validate_visibility(payload.get("is_public", not password), bool(password))
     with get_conn() as conn:
         cursor = conn.execute(
-            "INSERT INTO groups (name, password) VALUES (?, ?)",
-            (name, password),
+            "INSERT INTO groups (name, password, is_public) VALUES (?, ?, ?)",
+            (name, password, int(is_public)),
         )
         group_id = last_insert_id(cursor)
-        season_name = "Primer Temporada"
         season_cursor = conn.execute(
             "INSERT INTO seasons (group_id, name) VALUES (?, ?)",
-            (group_id, season_name),
+            (group_id, "Primer Temporada"),
         )
         conn.commit()
-    return {"id": group_id, "name": name, "password": password, "has_password": bool(password), "season_id": last_insert_id(season_cursor)}
+    return {
+        "id": group_id,
+        "name": name,
+        "has_password": bool(password),
+        "is_public": is_public,
+        "season_id": last_insert_id(season_cursor),
+        "token": group_token(_fetch_group(group_id)),
+    }
+
+
+@app.post("/groups/visibility")
+def set_group_visibility(payload: dict[str, Any]) -> dict[str, Any]:
+    group_id = require_editor_group_id()
+    is_public = _validate_visibility(payload.get("is_public"), bool(_stored_password(_fetch_group(group_id))))
+    with get_conn() as conn:
+        conn.execute("UPDATE groups SET is_public = ? WHERE id = ?", (int(is_public), group_id))
+        conn.commit()
+    return {"group_id": group_id, "is_public": is_public}
 
 
 @app.get("/seasons")
@@ -883,11 +991,14 @@ def get_seasons() -> list[dict[str, Any]]:
 
 @app.post("/seasons")
 def create_season(payload: dict[str, Any]) -> dict[str, Any]:
-    group_id = _parse_positive_int(payload.get("group_id")) or get_current_group_id()
+    requested_id = _parse_positive_int(payload.get("group_id"))
+    if requested_id:
+        _requested_group_id.set(requested_id)
+    if get_current_group_id() <= 0:
+        raise HTTPException(status_code=400, detail="Elegí un grupo antes de crear una temporada")
+    group_id = require_editor_group_id()
     name = (payload.get("name") or "").strip() or "Primer Temporada"
     with get_conn() as conn:
-        if group_id <= 0 or conn.execute("SELECT 1 FROM groups WHERE id = ?", (group_id,)).fetchone() is None:
-            raise HTTPException(status_code=400, detail="Elegí un grupo antes de crear una temporada")
         cursor = conn.execute(
             "INSERT INTO seasons (group_id, name) VALUES (?, ?) RETURNING id",
             (group_id, name),
@@ -916,9 +1027,11 @@ def require_admin(x_admin_token: str | None) -> None:
 def _as_group(group_id: int, season_id: int = 0):
     group_token = _requested_group_id.set(group_id)
     season_token = _requested_season_id.set(season_id)
+    admin_token = _admin_read.set(True)
     try:
         yield
     finally:
+        _admin_read.reset(admin_token)
         _requested_group_id.reset(group_token)
         _requested_season_id.reset(season_token)
 
@@ -927,7 +1040,7 @@ def _as_group(group_id: int, season_id: int = 0):
 def admin_list_groups(x_admin_token: str | None = Header(default=None)) -> list[dict[str, Any]]:
     require_admin(x_admin_token)
     with get_conn() as conn:
-        groups = conn.execute("SELECT id, name, password, created_at FROM groups ORDER BY id ASC").fetchall()
+        groups = conn.execute("SELECT id, name, password, is_public, created_at FROM groups ORDER BY id ASC").fetchall()
         result: list[dict[str, Any]] = []
         for group in groups:
             gid = group["id"]
@@ -941,6 +1054,7 @@ def admin_list_groups(x_admin_token: str | None = Header(default=None)) -> list[
                 "id": gid,
                 "name": group["name"],
                 "password": (group["password"] or "").strip(),
+                "is_public": bool(group["is_public"]),
                 "created_at": str(group["created_at"] or ""),
                 "players": players,
                 "seasons": seasons,

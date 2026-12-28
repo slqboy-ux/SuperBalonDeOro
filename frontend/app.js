@@ -13,6 +13,7 @@ const appShell = document.getElementById("appShell");
 const groupGateList = document.getElementById("groupGateList");
 const newGroupNameInput = document.getElementById("newGroupName");
 const newGroupPasswordInput = document.getElementById("newGroupPassword");
+const newGroupPublicInput = document.getElementById("newGroupPublic");
 const createGroupGateBtn = document.getElementById("createGroupGateBtn");
 const taglineEl = document.getElementById("tagline");
 const bulkPlayersInput = document.getElementById("bulkPlayersInput");
@@ -32,6 +33,8 @@ const shareTeamsBtn = document.getElementById("shareTeamsBtn");
 const gateSeasonSelect = document.getElementById("gateSeasonSelect");
 const enterAppBtn = document.getElementById("enterAppBtn");
 const changeGroupBtn = document.getElementById("changeGroupBtn");
+const readOnlyBanner = document.getElementById("readOnlyBanner");
+const visibilityBtn = document.getElementById("visibilityBtn");
 
 // Grupo/temporada activos de ESTE dispositivo. Se guardan en localStorage y se
 // mandan en cada request (X-Group-Id / X-Season-Id); el servidor no guarda nada
@@ -63,10 +66,37 @@ function setDeviceContext(groupId, seasonId) {
 
 loadDeviceContext();
 
+// Grupos en los que este dispositivo ya puso la contraseña: { id: { token, name } }.
+const ACCESS_STORAGE_KEY = "hayequipo.access";
+let groupAccess = {};
+try {
+  groupAccess = JSON.parse(localStorage.getItem(ACCESS_STORAGE_KEY) || "null") || {};
+} catch {
+  groupAccess = {};
+}
+
+function saveGroupAccess(groupId, access) {
+  if (access) groupAccess[groupId] = access;
+  else delete groupAccess[groupId];
+  try {
+    localStorage.setItem(ACCESS_STORAGE_KEY, JSON.stringify(groupAccess));
+  } catch {
+    // Ignorado: queda en memoria.
+  }
+}
+
+// Los nombres los escribe cualquiera: siempre escaparlos antes de usar innerHTML.
+function esc(value) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(value ?? "").replace(/[&<>"']/g, (char) => entities[char]);
+}
+
 async function fetchJson(url, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
   if (deviceContext.groupId) headers["X-Group-Id"] = String(deviceContext.groupId);
   if (deviceContext.seasonId) headers["X-Season-Id"] = String(deviceContext.seasonId);
+  const access = groupAccess[deviceContext.groupId];
+  if (access) headers["X-Group-Token"] = access.token;
 
   const response = await fetch(url, {
     ...options,
@@ -96,6 +126,32 @@ async function fetchJson(url, options = {}) {
   return response.json();
 }
 
+// Grupos visibles + los invisibles a los que ya entró este dispositivo.
+async function fetchGroups() {
+  const groups = await fetchJson(`${apiUrl}/groups`);
+  const listed = new Set(groups.map((group) => group.id));
+  const own = Object.entries(groupAccess)
+    .filter(([id]) => !listed.has(Number(id)))
+    .map(([id, access]) => ({ id: Number(id), name: access.name, has_password: true, is_public: false }));
+  return [...own, ...groups];
+}
+
+// credentials: { group_id, password } o { group_name, password }
+async function loginToGroup(credentials) {
+  const login = await fetchJson(`${apiUrl}/groups/login`, {
+    method: "POST",
+    body: JSON.stringify(credentials),
+  });
+  saveGroupAccess(login.group_id, { token: login.token, name: login.name });
+  return login;
+}
+
+function describeGroup(group) {
+  if (!group.is_public) return "🔒 Invisible";
+  if (!group.has_password) return "Abierto: cualquiera puede modificar";
+  return groupAccess[group.id] ? "Visible · podés modificar" : "👁 Visible · seguí la tabla";
+}
+
 function syncDefaultTeamSize(playerCount) {
   const defaultSize = playerCount > 0 ? Math.max(1, Math.floor(playerCount / 2)) : 2;
   if (!teamSizeInput.value || Number(teamSizeInput.value) === 2) {
@@ -116,8 +172,8 @@ function renderPlayers(players) {
     .map(
       (player) => `
         <li>
-          <span>${player.name}</span>
-          <button class="delete-player-btn" type="button" data-player-id="${player.id}" aria-label="Eliminar ${player.name}">Eliminar</button>
+          <span>${esc(player.name)}</span>
+          <button class="delete-player-btn edit-only" type="button" data-player-id="${player.id}" aria-label="Eliminar ${esc(player.name)}">Eliminar</button>
         </li>
       `
     )
@@ -150,8 +206,8 @@ function renderTeams(teams) {
     .map(
       (team) => `
         <div class="team-card">
-          <strong>${team.name}</strong>
-          <div class="members">${team.players.map((p) => p.name).join(", ") || "Sin jugadores"}</div>
+          <strong>${esc(team.name)}</strong>
+          <div class="members">${esc(team.players.map((p) => p.name).join(", ")) || "Sin jugadores"}</div>
         </div>
       `
     )
@@ -192,11 +248,11 @@ function renderMatches(matches) {
 
       return `
         <li class="match-item">
-          <span class="match-result">${match.home_name} ${match.home_goals} - ${match.away_goals} ${match.away_name}</span>
-          ${meta.length ? `<span class="match-meta">${meta.join(" • ")}</span>` : ""}
-          ${homePlayers ? `<span class="match-meta"><strong>${match.home_name}:</strong> ${homePlayers}</span>` : ""}
-          ${awayPlayers ? `<span class="match-meta"><strong>${match.away_name}:</strong> ${awayPlayers}</span>` : ""}
-          ${observationText ? `<span class="match-note">${observationText}</span>` : ""}
+          <span class="match-result">${esc(match.home_name)} ${match.home_goals} - ${match.away_goals} ${esc(match.away_name)}</span>
+          ${meta.length ? `<span class="match-meta">${esc(meta.join(" • "))}</span>` : ""}
+          ${homePlayers ? `<span class="match-meta"><strong>${esc(match.home_name)}:</strong> ${esc(homePlayers)}</span>` : ""}
+          ${awayPlayers ? `<span class="match-meta"><strong>${esc(match.away_name)}:</strong> ${esc(awayPlayers)}</span>` : ""}
+          ${observationText ? `<span class="match-note">${esc(observationText)}</span>` : ""}
         </li>
       `;
     })
@@ -214,7 +270,7 @@ function renderStandings(standings) {
       (player) => `
         <tr>
           <td>${player.position}</td>
-          <td>${player.player_name}</td>
+          <td>${esc(player.player_name)}</td>
           <td>${player.played}</td>
           <td>${player.wins}</td>
           <td>${player.draws}</td>
@@ -231,7 +287,7 @@ function renderStandings(standings) {
 
 function populateTeamSelects(teams) {
   const options = teams
-    .map((team) => `<option value="${team.id}">${team.name}</option>`)
+    .map((team) => `<option value="${team.id}">${esc(team.name)}</option>`)
     .join("");
 
   homeTeamSelect.innerHTML = options;
@@ -255,6 +311,12 @@ async function renderGateSeasons(groupId) {
     const currentConfig = await fetchJson(`${apiUrl}/config`);
     const configGroupId = Number(currentConfig.current_group_id || 0);
     if (!configGroupId) {
+      if (groupAccess[groupId]) {
+        // El token guardado ya no sirve (p. ej. cambió la contraseña).
+        saveGroupAccess(groupId, null);
+        renderGroupGate(await fetchGroups());
+        alert("Este grupo pide la contraseña de nuevo. Entrá con el nombre y la contraseña.");
+      }
       gateSeasonSelect.innerHTML = '<option value="">Seleccioná un grupo primero</option>';
       gateSeasonSelect.disabled = true;
       enterAppBtn.disabled = true;
@@ -269,11 +331,11 @@ async function renderGateSeasons(groupId) {
       return;
     }
 
-    const selectedGroup = (await fetchJson(`${apiUrl}/groups`)).find((group) => group.id === groupId);
+    const selectedGroup = (await fetchGroups()).find((group) => group.id === groupId);
     const groupName = selectedGroup ? selectedGroup.name : "Grupo";
 
     gateSeasonSelect.innerHTML = seasons
-      .map((season) => `<option value="${season.id}">${groupName} - ${season.name}</option>`)
+      .map((season) => `<option value="${season.id}">${esc(groupName)} - ${esc(season.name)}</option>`)
       .join("");
     gateSeasonSelect.disabled = false;
     enterAppBtn.disabled = false;
@@ -304,8 +366,8 @@ function renderGroupGate(groups) {
     .map(
       (group) => `
         <button class="group-gate-item" type="button" data-group-id="${group.id}">
-          <span>${group.name}</span>
-          <small>${group.has_password ? "Protegido con contraseña" : "Acceso libre"}</small>
+          <span>${esc(group.name)}</span>
+          <small>${describeGroup(group)}</small>
         </button>
       `
     )
@@ -331,18 +393,8 @@ function renderGroupGate(groups) {
       if (!group) return;
 
       try {
-        let password = "";
-        if (group.has_password) {
-          password = window.prompt(`Ingresá la contraseña de "${group.name}"`);
-          if (password === null) return;
-        }
-
-        const login = await fetchJson(`${apiUrl}/groups/login`, {
-          method: "POST",
-          body: JSON.stringify({ group_id: groupId, password }),
-        });
-
-        setDeviceContext(login.group_id, login.season_id);
+        // Los visibles se siguen sin contraseña; se pide recién para modificar.
+        setDeviceContext(groupId, 0);
         selectedGateGroupId = groupId;
         await renderGateSeasons(groupId);
       } catch (error) {
@@ -359,7 +411,7 @@ function renderGroups(groups, selectedGroupId) {
   }
 
   groupSelect.innerHTML = groups
-    .map((group) => `<option value="${group.id}">${group.name}</option>`)
+    .map((group) => `<option value="${group.id}">${esc(group.name)}</option>`)
     .join("");
   groupSelect.value = String(selectedGroupId ?? groups[0].id);
 }
@@ -371,7 +423,7 @@ function renderSeasons(seasons, selectedSeasonId) {
   }
 
   seasonSelect.innerHTML = seasons
-    .map((season) => `<option value="${season.id}">${season.name}</option>`)
+    .map((season) => `<option value="${season.id}">${esc(season.name)}</option>`)
     .join("");
   seasonSelect.value = String(selectedSeasonId ?? seasons[0].id);
 }
@@ -417,6 +469,62 @@ function applyMatchFormDefaults(matches) {
   }
 }
 
+function renderAccess(config) {
+  document.body.classList.toggle("read-only", !config.can_edit);
+  readOnlyBanner.classList.toggle("hidden", config.can_edit);
+  visibilityBtn.classList.toggle("hidden", !config.can_edit || !config.has_password);
+  visibilityBtn.textContent = config.is_public ? "👁 Visible" : "🔒 Invisible";
+  visibilityBtn.dataset.public = String(config.is_public);
+}
+
+async function unlockCurrentGroup() {
+  const password = window.prompt("Ingresá la contraseña del grupo");
+  if (!password) return;
+  try {
+    await loginToGroup({ group_id: deviceContext.groupId, password });
+    await loadData();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+async function toggleVisibility() {
+  const makePublic = visibilityBtn.dataset.public !== "true";
+  const question = makePublic
+    ? "¿Hacer visible el grupo? Cualquiera va a poder ver los jugadores, los partidos y la tabla. Para modificar se sigue necesitando la contraseña."
+    : "¿Hacer invisible el grupo? No va a aparecer en la lista y sólo se podrá ver con el nombre y la contraseña.";
+  if (!window.confirm(question)) return;
+  try {
+    await fetchJson(`${apiUrl}/groups/visibility`, {
+      method: "POST",
+      body: JSON.stringify({ is_public: makePublic }),
+    });
+    await loadData();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+async function enterWithPassword() {
+  const nameInput = document.getElementById("loginGroupName");
+  const passwordInput = document.getElementById("loginGroupPassword");
+  const groupName = nameInput.value.trim();
+  if (!groupName) {
+    alert("Escribí el nombre del grupo.");
+    return;
+  }
+  try {
+    const login = await loginToGroup({ group_name: groupName, password: passwordInput.value });
+    nameInput.value = "";
+    passwordInput.value = "";
+    setDeviceContext(login.group_id, login.season_id);
+    showAppShell(true);
+    await loadData();
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
 async function loadData() {
   try {
     const config = await fetchJson(`${apiUrl}/config`);
@@ -429,7 +537,7 @@ async function loadData() {
     }
 
     const [groups, seasons, players, teams, matches, standings, summary] = await Promise.all([
-      fetchJson(`${apiUrl}/groups`),
+      fetchGroups(),
       fetchJson(`${apiUrl}/seasons`),
       fetchJson(`${apiUrl}/players`),
       fetchJson(`${apiUrl}/teams`),
@@ -447,6 +555,7 @@ async function loadData() {
     totalMatchesEl.textContent = String(summary.total_matches ?? matches.length);
     championNameEl.textContent = summary.champion ? summary.champion.player_name : "Sin resultados";
 
+    renderAccess(config);
     renderGroupGate(groups);
     renderGroups(groups, config.current_group_id);
     renderSeasons(seasons, config.current_season_id);
@@ -629,7 +738,8 @@ function buildInviteText() {
   if (groupName) {
     lines.push(`Entrá al grupo "${groupName}".`);
   }
-  lines.push("", `Entrá acá: ${APP_SHARE_URL}`);
+  const directLink = groupName && visibilityBtn.dataset.public === "true";
+  lines.push("", `Entrá acá: ${APP_SHARE_URL}${directLink ? `?grupo=${deviceContext.groupId}` : ""}`);
   return lines.join("\n");
 }
 
@@ -713,12 +823,17 @@ async function createGroup() {
 
   const password = window.prompt("Contraseña del grupo (opcional)", "");
   if (password === null) return;
+  // Sin contraseña el grupo sólo puede ser visible.
+  const isPublic =
+    !password.trim() ||
+    window.confirm("¿Querés que el grupo sea VISIBLE?\n\nAceptar: cualquiera puede seguir la tabla, sin modificar.\nCancelar: invisible, sólo se ve con la contraseña.");
 
   try {
     const response = await fetchJson(`${apiUrl}/groups`, {
       method: "POST",
-      body: JSON.stringify({ name, password }),
+      body: JSON.stringify({ name, password, is_public: isPublic }),
     });
+    if (response.has_password) saveGroupAccess(response.id, { token: response.token, name: response.name });
     setDeviceContext(response.id, response.season_id);
     showAppShell(true);
     loadData();
@@ -734,18 +849,25 @@ async function createGroupFromGate() {
     alert("Poné un nombre para el grupo.");
     return;
   }
+  const isPublic = newGroupPublicInput.checked;
+  if (!isPublic && !password) {
+    alert("Un grupo invisible necesita contraseña. Poné una o marcá el grupo como visible.");
+    return;
+  }
 
   try {
     const response = await fetchJson(`${apiUrl}/groups`, {
       method: "POST",
-      body: JSON.stringify({ name, password }),
+      body: JSON.stringify({ name, password, is_public: isPublic }),
     });
+    if (response.has_password) saveGroupAccess(response.id, { token: response.token, name: response.name });
     setDeviceContext(response.id, response.season_id);
     selectedGateGroupId = response.id;
     newGroupNameInput.value = "";
     newGroupPasswordInput.value = "";
+    newGroupPublicInput.checked = false;
 
-    const groups = await fetchJson(`${apiUrl}/groups`);
+    const groups = await fetchGroups();
     renderGroupGate(groups);
     await renderGateSeasons(response.id);
   } catch (error) {
@@ -799,7 +921,7 @@ async function returnToGroupSelection() {
   enterAppBtn.disabled = true;
 
   try {
-    const groups = await fetchJson(`${apiUrl}/groups`);
+    const groups = await fetchGroups();
     renderGroupGate(groups);
   } catch (error) {
     console.error(error);
@@ -831,6 +953,9 @@ document.getElementById("copyPlayersBtn").addEventListener("click", copyPlayerLi
 document.getElementById("generateTeamsBtn").addEventListener("click", generateTeams);
 document.getElementById("shareTeamsBtn").addEventListener("click", shareTeamsOnWhatsapp);
 document.getElementById("saveMatchBtn").addEventListener("click", saveMatch);
+document.getElementById("unlockBtn").addEventListener("click", unlockCurrentGroup);
+document.getElementById("loginGroupBtn").addEventListener("click", enterWithPassword);
+visibilityBtn.addEventListener("click", toggleVisibility);
 changeGroupBtn.addEventListener("click", returnToGroupSelection);
 document.querySelectorAll("[data-invite]").forEach((button) => button.addEventListener("click", inviteFriends));
 groupSelect.addEventListener("change", changeCurrentGroup);
@@ -881,12 +1006,19 @@ playerNameInput.addEventListener("keydown", (event) => {
 
 (async function bootstrap() {
   try {
-    const groups = await fetchJson(`${apiUrl}/groups`);
+    // Link directo a un grupo visible: /?grupo=ID
+    const linkedGroupId = Number(new URLSearchParams(window.location.search).get("grupo")) || 0;
+    if (linkedGroupId) {
+      if (linkedGroupId !== deviceContext.groupId) setDeviceContext(linkedGroupId, 0);
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+    const groups = await fetchGroups();
     renderGroupGate(groups);
     if (!deviceContext.groupId) {
       showAppShell(false);
       return;
     }
+    const previousGroupId = deviceContext.groupId;
     const config = await fetchJson(`${apiUrl}/config`);
     setDeviceContext(config.current_group_id, config.current_season_id);
     if (config.current_group_id && config.current_season_id) {
@@ -895,6 +1027,9 @@ playerNameInput.addEventListener("keydown", (event) => {
       return;
     }
     showAppShell(false);
+    // Dispositivos que ya usaban un grupo con contraseña, o link a uno invisible.
+    saveGroupAccess(previousGroupId, null);
+    document.getElementById("loginNotice").classList.remove("hidden");
   } catch (error) {
     console.error(error);
     showAppShell(false);

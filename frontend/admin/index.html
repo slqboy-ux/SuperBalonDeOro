@@ -133,7 +133,7 @@
                 <span class="pill">${g.players} jugadores</span>
                 <span class="pill">${g.matches} partidos</span>
                 <span class="pill">${g.seasons} temp.</span>
-                <span class="pill">${g.password ? "🔒 con clave" : "sin clave"}</span>
+                <span class="pill">${g.password ? "🔒 con clave" : "sin clave"}</span><span class="pill">${g.is_public ? "visible" : "invisible"}</span>
               </div>
             </button>`).join("") || `<p class="muted">No hay grupos todavía.</p>`}
         </div>`;

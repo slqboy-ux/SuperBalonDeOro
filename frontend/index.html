@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SUPERBALON DE ORO</title>
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="styles.css?v=2" />
   </head>
   <body>
     <div id="groupGate" class="gate-screen">
@@ -31,8 +31,21 @@
         </div>
 
         <div class="group-create-box">
+          <strong>Entrar con contraseña</strong>
+          <p id="loginNotice" class="helper-text login-notice hidden">Este grupo ahora es invisible: entrá una vez con el nombre y la contraseña y queda guardado en este dispositivo.</p>
+          <input id="loginGroupName" type="text" placeholder="Nombre del grupo" autocomplete="off" />
+          <input id="loginGroupPassword" type="password" placeholder="Contraseña" autocomplete="off" />
+          <button id="loginGroupBtn" type="button">Entrar al grupo</button>
+        </div>
+
+        <div class="group-create-box">
+          <strong>Crear un grupo nuevo</strong>
           <input id="newGroupName" type="text" placeholder="Nombre del grupo" />
           <input id="newGroupPassword" type="password" placeholder="Contraseña (opcional)" />
+          <label class="check-row">
+            <input id="newGroupPublic" type="checkbox" />
+            <span><strong>Grupo visible</strong> Cualquiera puede seguir la tabla. Para modificar hace falta la contraseña.</span>
+          </label>
           <button id="createGroupGateBtn" type="button">Crear grupo</button>
         </div>
         </div>
@@ -42,7 +55,7 @@
           <ol class="howto-steps">
             <li>
               <strong>Creá tu grupo</strong>
-              <span>O entrá al de tus amigos. Ponele contraseña si querés que sea privado.</span>
+              <span>O entrá al de tus amigos. Elegí si es visible, para que otros sigan la tabla, o invisible.</span>
             </li>
             <li>
               <strong>Cargá los jugadores</strong>
@@ -88,10 +101,16 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="visibilityBtn" class="ghost-btn small-btn hidden" type="button" title="Cambiar visibilidad del grupo"></button>
           <button class="invite-btn small-btn" type="button" data-invite>Invitar</button>
           <button id="changeGroupBtn" class="ghost-btn small-btn" type="button">Cambiar grupo</button>
         </div>
       </header>
+
+      <div id="readOnlyBanner" class="read-only-banner hidden">
+        <span>👁 Estás siguiendo este grupo. Para cargar o modificar datos hace falta la contraseña.</span>
+        <button id="unlockBtn" class="small-btn" type="button">Tengo la contraseña</button>
+      </div>
 
       <section class="hero panel">
         <div class="hero-copy">
@@ -117,10 +136,10 @@
           </div>
           <div class="context-actions">
             <button id="newGroupBtn" class="ghost-btn small-btn" type="button">Nuevo grupo</button>
-            <button id="newSeasonBtn" class="ghost-btn small-btn" type="button">Nueva temporada</button>
+            <button id="newSeasonBtn" class="edit-only ghost-btn small-btn" type="button">Nueva temporada</button>
           </div>
-          <input id="seasonInput" type="text" placeholder="Nombre de la temporada" />
-          <button id="saveSeasonBtn">Guardar</button>
+          <input id="seasonInput" class="edit-only" type="text" placeholder="Nombre de la temporada" />
+          <button id="saveSeasonBtn" class="edit-only">Guardar</button>
         </div>
       </section>
 
@@ -158,7 +177,7 @@
             <h2>Jugadores</h2>
           </div>
 
-          <div class="bulk-box">
+          <div class="bulk-box edit-only">
             <label for="bulkPlayersInput">Pegar lista desde WhatsApp</label>
             <p class="helper-text">Pegá los nombres (uno por línea o separados por coma; se ignoran números y viñetas). Se agregan a la lista actual y los que ya estén se saltan.</p>
             <textarea id="bulkPlayersInput" placeholder="Dani, Javi, Leo&#10;Tomi&#10;Nico&#10;1. Bruno&#10;2. Ove"></textarea>
@@ -168,7 +187,7 @@
             </div>
           </div>
 
-          <div class="row single-input">
+          <div class="row single-input edit-only">
             <input id="playerName" type="text" placeholder="Nombre del jugador" />
             <button id="addPlayerBtn">Agregar jugador</button>
           </div>
@@ -180,12 +199,12 @@
             <p class="eyebrow">Paso 2</p>
             <h2>Armar equipos</h2>
           </div>
-          <div class="row compact">
+          <div class="row compact edit-only">
             <label for="teamSize">Jugadores por equipo</label>
             <input id="teamSize" type="number" min="1" max="10" value="2" />
           </div>
-          <p class="helper-text">Para una nueva fecha, podés volver a generar equipos y seguir cargando partidos; la tabla acumula los resultados anteriores.</p>
-          <button id="generateTeamsBtn" class="secondary-btn">Generar equipos</button>
+          <p class="helper-text edit-only">Para una nueva fecha, podés volver a generar equipos y seguir cargando partidos; la tabla acumula los resultados anteriores.</p>
+          <button id="generateTeamsBtn" class="edit-only secondary-btn">Generar equipos</button>
           <button id="shareTeamsBtn" class="secondary-btn ghost-btn share-btn" type="button">Compartir equipos</button>
           <div id="teamList" class="team-list"></div>
         </section>
@@ -193,15 +212,15 @@
         <section class="panel panel-wide">
           <div class="panel-header">
             <p class="eyebrow">Paso 3</p>
-            <h2>Guardar resultado</h2>
+            <h2>Resultados</h2>
           </div>
-          <div class="match-meta-grid">
+          <div class="match-meta-grid edit-only">
             <input id="matchDate" type="datetime-local" />
             <input id="matchLocation" type="text" placeholder="Lugar del partido" />
           </div>
-          <input id="matchNotes" type="text" placeholder="Comentario especial (ej.: equipo 1 remera roja, premio, etc.)" />
+          <input id="matchNotes" class="edit-only" type="text" placeholder="Comentario especial (ej.: equipo 1 remera roja, premio, etc.)" />
 
-          <div class="result-form">
+          <div class="result-form edit-only">
             <select id="homeTeamSelect"></select>
             <input id="homeGoals" type="number" min="0" value="0" />
             <span class="vs-text">vs</span>
@@ -243,6 +262,6 @@
       </main>
     </div>
 
-    <script src="app.js"></script>
+    <script src="app.js?v=2"></script>
   </body>
 </html>

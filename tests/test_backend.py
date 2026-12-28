@@ -65,7 +65,7 @@ class DeletePlayerEndpointTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
 
     def test_groups_list_does_not_expose_passwords(self):
-        self.client.post("/groups", json={"name": "Privado", "password": "clave-secreta"})
+        self.client.post("/groups", json={"name": "Privado", "password": "clave-secreta", "is_public": True})
         response = self.client.get("/groups")
         self.assertNotIn("clave-secreta", response.text)
         listed = next(g for g in response.json() if g["name"] == "Privado")
@@ -195,7 +195,7 @@ class AdminPanelTest(unittest.TestCase):
 
     def _group_with_match(self, name):
         group = self.client.post("/groups", json={"name": name, "password": "clave"}).json()
-        headers = self._ctx(group["id"], group["season_id"])
+        headers = {**self._ctx(group["id"], group["season_id"]), "X-Group-Token": group["token"]}
         self.client.post("/players", json={"name": "Ana"}, headers=headers)
         self.client.post("/players", json={"name": "Beto"}, headers=headers)
         self.client.post("/teams/generate", json={"team_size": 1}, headers=headers)
@@ -237,3 +237,134 @@ class AdminPanelTest(unittest.TestCase):
         response = self.client.get("/admin/")
         self.assertEqual(response.status_code, 200)
         self.assertIn("Hay Equipo · Admin", response.text)
+
+
+class GroupAccessTest(unittest.TestCase):
+    setUp = DeletePlayerEndpointTest.setUp
+    tearDown = DeletePlayerEndpointTest.tearDown
+    READS = ("/players", "/teams", "/matches", "/standings", "/seasons")
+
+    def _group(self, name, is_public, password="clave"):
+        group = self.client.post(
+            "/groups", json={"name": name, "password": password, "is_public": is_public}
+        ).json()
+        viewer = {"X-Group-Id": str(group["id"]), "X-Season-Id": str(group["season_id"])}
+        editor = {**viewer, "X-Group-Token": group["token"]}
+        for player in ("Ana", "Beto"):
+            self.assertEqual(self.client.post("/players", json={"name": player}, headers=editor).status_code, 200)
+        self.assertEqual(self.client.post("/teams/generate", json={"team_size": 1}, headers=editor).status_code, 200)
+        return group, viewer, editor
+
+    def _write_attempts(self, headers, group):
+        player_id = self.backend.get_conn().execute(
+            "SELECT id FROM players WHERE group_id = ? LIMIT 1", (group["id"],)
+        ).fetchone()["id"]
+        c = self.client
+        return {
+            "add player": c.post("/players", json={"name": "Intruso"}, headers=headers),
+            "delete player": c.delete(f"/players/{player_id}", headers=headers),
+            "delete all": c.delete("/players", headers=headers),
+            "teams": c.post("/teams/generate", json={"team_size": 1}, headers=headers),
+            "match": c.post("/matches", json={"home_team_id": 1, "away_team_id": 2}, headers=headers),
+            "season": c.post("/seasons", json={"name": "X"}, headers=headers),
+            "season by body": c.post("/seasons", json={"name": "X", "group_id": group["id"]}),
+            "rename": c.post("/config", json={"season_name": "X"}, headers=headers),
+            "rename by body": c.post("/config", json={"season_name": "X", "current_group_id": group["id"]}),
+            "visibility": c.post("/groups/visibility", json={"is_public": True}, headers=headers),
+        }
+
+    def test_visible_group_can_be_followed_but_not_modified(self):
+        group, viewer, editor = self._group("Visible", True)
+        self.assertIn("Visible", [g["name"] for g in self.client.get("/groups").json()])
+        self.assertEqual(len(self.client.get("/standings", headers=viewer).json()), 2)
+        self.assertFalse(self.client.get("/config", headers=viewer).json()["can_edit"])
+        self.assertTrue(self.client.get("/config", headers=editor).json()["can_edit"])
+        for action, response in self._write_attempts(viewer, group).items():
+            self.assertEqual(response.status_code, 403, action)
+        self.assertEqual(len(self.client.get("/players", headers=viewer).json()), 2)
+        self.assertEqual(len(self.client.get("/seasons", headers=viewer).json()), 1)
+
+    def test_invisible_group_is_hidden_without_token(self):
+        group, viewer, editor = self._group("Oculto", False)
+        self.assertNotIn("Oculto", self.client.get("/groups", headers=viewer).text)
+        self.assertNotIn("Oculto", self.client.get("/config", headers=viewer).text)
+        for path in self.READS:
+            self.assertEqual(self.client.get(path, headers=viewer).json(), [], path)
+        for action, response in self._write_attempts(viewer, group).items():
+            self.assertGreaterEqual(response.status_code, 400, action)
+        self.assertEqual(len(self.client.get("/players", headers=editor).json()), 2)
+        self.assertIn("Oculto", self.client.get("/groups", headers=editor).text)
+
+    def test_token_of_one_group_does_not_open_another(self):
+        _, viewer_a, _ = self._group("A", False)
+        _, _, editor_b = self._group("B", False)
+        crossed = {**viewer_a, "X-Group-Token": editor_b["X-Group-Token"]}
+        self.assertEqual(self.client.get("/players", headers=crossed).json(), [])
+
+    def test_login_by_name_opens_invisible_group(self):
+        group, _, _ = self._group("Los Ñandúes", False)
+        login = lambda name, pw: self.client.post("/groups/login", json={"group_name": name, "password": pw})
+        ok = login(" los ñandúes ", "clave")
+        self.assertEqual((ok.status_code, ok.json()["token"]), (200, group["token"]))
+        wrong, missing = login("Los Ñandúes", "no"), login("No existe", "no")
+        self.assertEqual((wrong.status_code, wrong.json()), (missing.status_code, missing.json()))
+
+    def test_visibility_toggle_and_password_requirement(self):
+        _, viewer, editor = self._group("Cambia", False)
+        toggle = lambda value, h: self.client.post("/groups/visibility", json={"is_public": value}, headers=h)
+        self.assertEqual(toggle(True, editor).status_code, 200)
+        self.assertEqual(len(self.client.get("/players", headers=viewer).json()), 2)
+        self.assertEqual(toggle(False, editor).status_code, 200)
+        self.assertEqual(self.client.get("/players", headers=viewer).json(), [])
+        self.assertEqual(self.client.post("/groups", json={"name": "Z", "is_public": False}).status_code, 400)
+
+    def test_migration_hides_only_groups_with_password_and_runs_once(self):
+        with self.backend.get_conn() as conn:
+            conn.execute("INSERT INTO groups (name, password) VALUES ('Vieja con clave', 'x')")
+            conn.execute("INSERT INTO groups (name, password) VALUES ('Vieja libre', '')")
+        self.backend.init_db()
+        names = [g["name"] for g in self.client.get("/groups").json()]
+        self.assertIn("Vieja libre", names)
+        self.assertNotIn("Vieja con clave", names)
+        group, viewer, _ = self._group("Elegida visible", True)
+        self.backend.init_db()
+        self.assertEqual(len(self.client.get("/players", headers=viewer).json()), 2)
+
+    def test_global_brand_cannot_be_changed(self):
+        self.client.post("/config", json={"brand": "Hackeado", "tagline": "Hackeado"})
+        self.assertNotIn("Hackeado", self.client.get("/config").text)
+
+
+class RedrawTeamsTest(unittest.TestCase):
+    setUp = DeletePlayerEndpointTest.setUp
+    tearDown = DeletePlayerEndpointTest.tearDown
+
+    def test_redrawing_teams_keeps_points_and_history(self):
+        group = self.client.post("/groups", json={"name": "Fechas"}).json()
+        headers = {"X-Group-Id": str(group["id"]), "X-Season-Id": str(group["season_id"])}
+        get = lambda path: self.client.get(path, headers=headers).json()
+        post = lambda path, body: self.client.post(path, json=body, headers=headers)
+        for name in ("Ana", "Beto", "Caro", "Dani"):
+            post("/players", {"name": name})
+
+        expected = {name: 0 for name in ("Ana", "Beto", "Caro", "Dani")}
+        previous = None
+        for played in range(1, 4):
+            post("/teams/generate", {"team_size": 2})
+            post("/teams/generate", {"team_size": 2})  # re-sorteo sin jugar: no deja restos
+            home, away = get("/teams")
+            result = {"home_team_id": home["id"], "away_team_id": away["id"], "home_goals": 1, "away_goals": 0}
+            self.assertEqual(post("/matches", result).status_code, 200)
+            for player in home["players"]:
+                expected[player["name"]] += 3
+            if previous:
+                self.assertEqual(post("/matches", previous).status_code, 400)
+            previous = result
+
+            self.assertEqual({row["player_name"]: row["points"] for row in get("/standings")}, expected)
+            matches = get("/matches")
+            self.assertEqual(len(matches), played)
+            self.assertTrue(all(len(m["home_players"]) == len(m["away_players"]) == 2 for m in matches))
+
+        with self.backend.get_conn() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM teams").fetchone()[0], 6)
