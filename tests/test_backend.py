@@ -329,6 +329,13 @@ class GroupAccessTest(unittest.TestCase):
             self.assertEqual(self.client.post("/groups", json=body).status_code, 400, body)
         self.assertNotIn('"Z"', self.client.get("/groups").text)
 
+    def test_new_groups_are_visible_by_default(self):
+        group = self.client.post("/groups", json={"name": "Nuevo", "password": "x"}).json()
+        self.assertTrue(group["is_public"])
+        self.assertIn("Nuevo", self.client.get("/groups").text)
+        config = self.client.get("/config", headers={"X-Group-Id": str(group["id"])}).json()
+        self.assertFalse(config["can_edit"])
+
     def test_open_example_group_stays_editable_but_cannot_be_hidden(self):
         headers = {"X-Group-Id": str(open_group(self, "Ejemplo")["id"])}
         self.assertEqual(self.client.post("/players", json={"name": "Ana"}, headers=headers).status_code, 200)

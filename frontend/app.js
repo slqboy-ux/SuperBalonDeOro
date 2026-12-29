@@ -866,7 +866,7 @@ async function createGroupFromGate() {
     selectedGateGroupId = response.id;
     newGroupNameInput.value = "";
     newGroupPasswordInput.value = "";
-    newGroupPublicInput.checked = false;
+    newGroupPublicInput.checked = true;
 
     const groups = await fetchGroups();
     renderGroupGate(groups);

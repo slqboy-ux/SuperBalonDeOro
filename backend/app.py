@@ -984,7 +984,7 @@ def create_group(payload: dict[str, Any]) -> dict[str, Any]:
     # Sólo quedan sin contraseña los grupos anteriores a esta regla (el de ejemplo).
     if not password:
         raise HTTPException(status_code=400, detail="El grupo necesita una contraseña")
-    is_public = _validate_visibility(payload.get("is_public", False), True)
+    is_public = _validate_visibility(payload.get("is_public", True), True)
     with get_conn() as conn:
         cursor = conn.execute(
             "INSERT INTO groups (name, password, is_public) VALUES (?, ?, ?)",
